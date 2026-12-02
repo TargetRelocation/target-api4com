@@ -1,0 +1,15 @@
+{
+  "name": "target-api4com",
+  "version": "1.0.0",
+  "description": "Integração API4Com -> CRM Target: busca ligações dos SDRs, transcreve, audita com IA e alimenta o placar.",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
+  }
+}
