@@ -1,47 +1,36 @@
-# target-api4com
+# Telefonia API4COM no CRM Target
 
-Integração da API4Com com o CRM da Target Relocation.
+O serviço recebe ligações encerradas, consulta a API4COM para chamadas ausentes e grava atendimentos, gravações e auditorias no Postgres do CRM. O ElevenLabs Scribe transcreve em português e separa os falantes. A OpenAI aplica a rubrica da Target, incluindo identificação do decisor, mobilidade e vistos, tratamento de objeções e próximo passo acordado.
 
-A cada 10 minutos, o serviço busca na API4Com as ligações dos SDRs. Para cada ligação:
+## Configuração
 
-1. Grava a ligação na tabela `api4com_calls` (criada pelo próprio serviço), sem duplicar.
-2. Liga ao lead certo pelo telefone (`persons`), dando preferência ao negócio aberto do próprio SDR (`deals`).
-3. **Não atendida:** registra uma atividade "Chamada" no lead.
-4. **Atendida:** baixa a gravação, transcreve (OpenAI) e:
-   - menos de 30 s ou fala curta: registra só a atividade;
-   - conversa de verdade: a IA dá a nota (0 a 100) segundo a rubrica da Target e grava em `sdr_call_audits` (aparece em **Placar SDR → Auditor de Ligações IA**), com atividade e resumo no lead.
-5. Atualiza o **Placar SDR** do dia (`sdr_daily_logs`): ligações feitas e conversas com o decisor. Nunca diminui o que o SDR marcou à mão (fica o maior valor).
-
-Também aceita o webhook `channel-hangup` da API4Com em `POST /webhooks/api4com?key=<WEBHOOK_SECRET>`, opcional. A varredura já cobre tudo, inclusive ligações feitas pelo discador da API4Com.
-
-O serviço não altera nem apaga dados existentes do CRM: só cria a própria tabela e insere registros novos.
-
-## Variáveis de ambiente (Railway)
-
-| Variável | Obrigatória | O que é |
+| Variável | Serviço | Uso |
 | --- | --- | --- |
-| `DATABASE_URL` | sim | String de conexão do Postgres do Supabase (Supabase → Connect → Session pooler) |
-| `API4COM_TOKEN` | sim | Token de acesso da API4Com (painel da API4Com → Token de acesso) |
-| `OPENAI_API_KEY` | sim | Pode referenciar a do serviço do site: `${{target-relocation-crm.OPENAI_API_KEY}}` |
-| `SDR_MAP` | não | JSON com e-mail (ou ramal) da API4Com → nome do SDR no CRM. Padrão: `{"comercial1@targetrelocation.com.br":"Aurea Azevedo","comercial2@targetrelocation.com.br":"Anderley Nino"}` |
-| `WEBHOOK_SECRET` | não | Ativa o webhook. Use um texto aleatório longo |
-| `POLL_MINUTES` | não | Intervalo da varredura. Padrão 10 |
-| `LOOKBACK_HOURS` | não | Janela de busca. Padrão 24 |
-| `MIN_AUDIT_SECONDS` | não | Duração mínima para auditar. Padrão 30 |
-| `TRANSCRIBE_MODEL` / `AUDIT_MODEL` | não | Padrão `gpt-4o-transcribe` / `gpt-4o-mini` |
+| `DATABASE_URL` | `target-api4com` | Conexão do **Supabase da Target**, com acesso às tabelas do CRM e à migração. Use o session pooler. |
+| `API4COM_TOKEN_AUREA` e `API4COM_TOKEN_ANDERLEY` | `target-api4com` | Tokens dos usuários da API4COM. `API4COM_TOKEN` segue disponível para contas que já usam token único. |
+| `OPENAI_API_KEY` | `target-api4com` | Chave para auditoria. Pode referenciar a chave do serviço do CRM no Railway. |
+| `ELEVENLABS_API_KEY` | `target-api4com` | Chave com acesso a Speech to Text. |
+| `SDR_MAP` | `target-api4com` | JSON relacionando os ramais a `Aurea Azevedo` e `Anderley Nino`. Necessário para o webhook, que informa o ramal. Os e-mails padrão continuam válidos para a varredura. |
+| `WEBHOOK_SECRET` | `target-api4com` | Segredo aleatório de pelo menos 32 caracteres. |
+| `API4COM_WEBHOOK_SECRET` | CRM | Referência à variável `WEBHOOK_SECRET` do worker. |
+| `API4COM_WORKER_URL` | CRM | `http://target-api4com.railway.internal:8080` |
+| `API4COM_WEBHOOK_URL` | processo de registro | `https://targetrelocation.com.br/api/webhooks/api4com`, sem parâmetros. |
+| `API4COM_WEBHOOK_UTC_OFFSET` | `target-api4com` | Offset de datas sem fuso no webhook. Padrão `-03:00`. A varredura mantém o offset recebido da API. |
+| `POLL_MINUTES` / `LOOKBACK_HOURS` | `target-api4com` | Padrões 10 minutos e 24 horas. |
+| `TRANSCRIBE_MODEL` / `AUDIT_MODEL` | `target-api4com` | Padrões `scribe_v2` e `gpt-4o-mini`. |
 
-## Rodar e testar
+Depois que a rota pública e o worker estiverem ativos, execute `node src/register-webhook.js` com os tokens e as duas variáveis de webhook do worker. O comando cria ou atualiza apenas a integração `target-crm` de cada usuário e evita incluir as chaves na saída.
 
-```bash
-npm install
-npm start                 # precisa das variáveis acima
-TEST_DATABASE_URL=postgres://postgres@localhost:5433/crm_test npm test
+A integração v1.8 entrega `channel-hangup` para chamadas feitas por `POST /calls` com `metadata.gateway = "target-crm"`. Envie `personId` ou `dealId` do CRM no metadata, quando disponíveis. As chamadas feitas no teclado do Webphone chegam pela varredura de cada usuário e são vinculadas pelo telefone quando o contato é inequívoco. A rota recebe apenas eventos autenticados e responde depois de gravar o registro.
+
+No CRM, abra **Placar SDR** para conferir o dia no horário de São Paulo. O painel mostra feitas, atendidas, tempo falado e média das notas das chamadas auditadas. Os registros manuais existentes continuam disponíveis. Em **Auditor de Ligações IA**, abra a transcrição ou o negócio vinculado. O link da gravação fica na atividade de chamada.
+
+## Validação
+
+```sh
+npm ci
+npm test
+npm start
 ```
 
-Os testes usam um Postgres local com o recorte das tabelas do CRM (`test/fixture.sql`).
-
-## Acompanhamento
-
-- `GET /health` responde `{"ok":true}`.
-- Os logs do Railway mostram cada varredura: ligações recebidas, novas, auditadas, curtas e falhas.
-- Ligações com erro ficam em `api4com_calls` com `status = 'retry'` e o motivo em `last_error`. Depois de 5 tentativas, param.
+Os testes usam um Postgres descartável e provedores simulados, sem credenciais ou ligações reais. O endpoint `GET /health` fica disponível depois da migração. Eventos repetidos não duplicam atividades e auditorias. Gravações atrasadas são reprocessadas com espera entre tentativas.
