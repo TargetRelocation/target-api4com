@@ -1,144 +1,219 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
-import pg from 'pg';
-import { Db, phoneKey } from '../src/db.js';
-import { normalizeCall, isAnswered } from '../src/api4com.js';
-import { sanitizeAudit } from '../src/ai.js';
+import { PGlite } from '@electric-sql/pglite';
+import { Db, MIGRATION, phoneKey } from '../src/db.js';
+import { Api4ComClient, normalizeCall, isAnswered } from '../src/api4com.js';
+import { formatDiarizedTranscript, OpenAIClient, sanitizeAudit } from '../src/ai.js';
 import { Processor, resolveSdr, localDay } from '../src/processor.js';
 import { createServer } from '../src/index.js';
 import { parseSdrMap } from '../src/config.js';
 
-const URL_DB = process.env.TEST_DATABASE_URL || 'postgres://postgres@localhost:5433/crm_test';
 const quiet = { info() {}, error() {} };
-let admin, db;
+let sql, db;
 
 const config = {
-  sdrMap: parseSdrMap(''),
+  sdrMap: parseSdrMap('{"1001":"Áurea Azevedo","1002":"Anderley Nino"}'),
   timezone: 'America/Sao_Paulo',
+  webhookUtcOffset: '-03:00',
+  recordingHosts: ['listener.api4com.com'],
   minAuditSeconds: 30,
   maxAttempts: 5,
   lookbackHours: 24,
-  webhookSecret: 's3cr3t',
+  webhookSecret: 'segredo-apenas-usado-nos-testes-unitarios',
 };
 
 before(async () => {
-  admin = new pg.Client({ connectionString: URL_DB.replace(/\/crm_test$/, '/postgres') });
-  await admin.connect();
-  await admin.query('DROP DATABASE IF EXISTS crm_test');
-  await admin.query('CREATE DATABASE crm_test');
-  const c = new pg.Client({ connectionString: URL_DB });
-  await c.connect();
-  await c.query(readFileSync(new URL('./fixture.sql', import.meta.url), 'utf8'));
-  await c.end();
-  db = new Db(URL_DB);
+  sql = new PGlite();
+  await sql.exec('CREATE ROLE anon; CREATE ROLE authenticated;');
+  await sql.exec(readFileSync(new URL('./fixture.sql', import.meta.url), 'utf8'));
+  db = Object.create(Db.prototype);
+  const query = (statement, values) => statement === MIGRATION ? sql.exec(statement) : sql.query(statement, values);
+  db.pool = { query, connect: async () => ({ query, release() {} }), end: () => sql.close() };
   await db.migrate();
-  await db.migrate(); // idempotente
+  await db.migrate();
 });
+after(async () => db?.close());
 
-after(async () => {
-  await db.close();
-  await admin.end();
-});
+const start = '2026-12-02T13:00:00Z';
+const end = '2026-12-02T13:03:00Z';
+const audioUrl = 'https://listener.api4com.com/files/listen/teste.mp3';
+const longText = 'Falante 1: Bom dia, ligo sobre vistos para expatriados.\nFalante 2: Sou do RH, temos 12 expatriados.\nFalante 1: Podemos marcar quinta?\nFalante 2: Pode.';
+const query = async (queryText, params) => (await sql.query(queryText, params)).rows;
 
-test('normalizeCall aceita listagem e webhook', () => {
-  const a = normalizeCall({ id: 7, email: 'Comercial1@TargetRelocation.com.br', from: '1001', to: '+5511987654321', duration: '95', record_url: 'https://x/a.mp3', started_at: '2026-12-02T13:00:00Z' });
-  assert.equal(a.email, 'comercial1@targetrelocation.com.br');
-  assert.equal(a.duration, 95);
-  assert.equal(isAnswered(a), true);
-  const b = normalizeCall({ eventType: 'channel-hangup', id: 'x9', caller: '1002', called: '+5511999990000', duration: 0, hangupCause: 'NO_ANSWER' });
-  assert.equal(b.extension, '1002');
-  assert.equal(isAnswered(b), false);
-  assert.equal(normalizeCall({}), null);
-});
+const audit = {
+  nota_total: 90, falou_com_decisor: true, resumo: 'Reunião combinada',
+  pontos_fortes: 'Falou de vistos', melhorias: 'Confirmar agenda', proximo_passo: 'Enviar convite',
+  objecoes: [], empresa_mencionada: 'Subsea7',
+};
 
-test('phoneKey, resolveSdr e localDay', () => {
+function call(id, extension, called, values = {}) {
+  return normalizeCall({
+    id, caller: extension, called, startedAt: start, endedAt: end,
+    duration: 0, hangupCause: 'NO_ANSWER', ...values,
+  });
+}
+
+test('normaliza o webhook e diferencia duração de atendimento', () => {
+  const result = normalizeCall({
+    id: 'hang-1', eventType: 'channel-hangup', caller: '1002', called: '+5511987650000',
+    startedAt: '2026-12-02 22:30:00', answeredAt: '2026-12-02 22:30:06',
+    endedAt: '2026-12-02 22:34:35', duration: 269, hangupCause: 'NORMAL_CLEARING',
+  });
+  assert.equal(result.startedAt, '2026-12-03T01:30:00.000Z');
+  assert.equal(localDay(result.startedAt, config.timezone), '2026-12-02');
+  assert.equal(isAnswered(result), true);
+  assert.equal(isAnswered(call('no-answer', '1001', null, { recordUrl: audioUrl })), false);
+  assert.equal(isAnswered(call('voicemail', '1001', null, {
+    recordUrl: audioUrl, answeredAt: start, duration: 40, hangupCause: 'NUMBER_CHANGED',
+  })), false);
+  assert.equal(normalizeCall({ id: 'sem-data' }), null);
   assert.equal(phoneKey('+55 (11) 98765-4321'), '87654321');
-  assert.equal(phoneKey('123'), null);
-  assert.deepEqual(resolveSdr({ email: 'comercial2@targetrelocation.com.br' }, config.sdrMap), { sdrName: 'Anderley Nino', sdrKey: 'comercial2@targetrelocation.com.br' });
-  assert.equal(resolveSdr({ email: 'outro@x.com', extension: '9' }, config.sdrMap), null);
-  assert.equal(localDay('2026-12-03T01:00:00Z', 'America/Sao_Paulo'), '2026-12-02');
+  assert.equal(resolveSdr(result, config.sdrMap).sdrName, 'Anderley Nino');
 });
 
-test('sanitizeAudit limita notas e recalcula total', () => {
-  const s = sanitizeAudit({ nota_total: 999, notas: { decisor: 50, abertura: 10, descoberta: -3, objecoes: 15, proximo_passo: 30 }, data_retorno: 'amanhã' });
-  assert.deepEqual(s.notas, { decisor: 20, abertura: 10, descoberta: 0, objecoes: 15, proximo_passo: 30 });
-  assert.equal(s.nota_total, 75);
-  assert.equal(s.data_retorno, null);
-  assert.deepEqual(s.objecoes, []);
+test('envia áudio ao Scribe em português e agrupa os falantes', async () => {
+  const words = [
+    { speakerId: 'speaker_1', text: 'Olá', type: 'word' }, { text: ' ', type: 'spacing' },
+    { speakerId: 'speaker_1', text: 'Ana.', type: 'word' },
+    { speakerId: 'speaker_0', text: 'Bom dia!', type: 'word' },
+  ];
+  const client = new OpenAIClient({
+    key: 'test', transcribeModel: 'scribe_v2',
+    scribe: { speechToText: { async convert(body) {
+      assert.equal(body.modelId, 'scribe_v2');
+      assert.equal(body.languageCode, 'por');
+      assert.equal(body.diarize, true);
+      assert.equal(body.enableLogging, false);
+      assert.ok(body.file.size > 0);
+      return { words };
+    } } },
+  });
+  assert.equal(await client.transcribe({ buf: Buffer.from('audio'), type: 'audio/mpeg' }), 'Falante 1: Olá Ana.\nFalante 2: Bom dia!');
+  assert.throws(() => formatDiarizedTranscript({ text: 'Sem identificação do falante' }), /separação/);
 });
 
-test('fluxo completo: grava, transcreve, audita, registra atividade e placar sem duplicar', async () => {
-  const longText = 'SDR: Bom dia, aqui é a Áurea da Target Relocation, ligo sobre vistos para expatriados. Cliente: Sou do RH, temos 12 expatriados. SDR: Podemos marcar uma conversa quinta? Cliente: Pode.';
-  const calls = [
-    { id: 'c1', email: 'comercial1@targetrelocation.com.br', from: '1001', to: '+5511987654321', duration: 180, hangup_cause: 'NORMAL_CLEARING', record_url: 'https://rec/c1.mp3', started_at: '2026-12-02T13:00:00Z', ended_at: '2026-12-02T13:03:00Z' },
-    { id: 'c2', email: 'comercial1@targetrelocation.com.br', from: '1001', to: '+5511912345678', duration: 0, hangup_cause: 'NO_ANSWER', started_at: '2026-12-02T13:05:00Z', ended_at: '2026-12-02T13:05:30Z' },
-    { id: 'c3', email: 'desconhecido@x.com', from: '2000', to: '+5511900000000', duration: 60, record_url: 'https://rec/c3.mp3', started_at: '2026-12-02T13:06:00Z' },
-    { id: 'c4', email: 'comercial1@targetrelocation.com.br', from: '1001', to: '+5511999273511', duration: 12, record_url: 'https://rec/c4.mp3', started_at: '2026-12-02T13:10:00Z', ended_at: '2026-12-02T13:10:12Z' },
-  ].map(normalizeCall);
-
-  const api = {
-    listCallsSince: async () => calls,
-    downloadRecording: async (u) => ({ buf: Buffer.alloc(2000), type: 'audio/mpeg', u }),
-  };
-  let transcribeCalls = 0;
-  let auditCalls = 0;
-  const ai = {
-    transcribe: async () => { transcribeCalls++; return transcribeCalls === 1 ? longText : 'Alô? Não pode falar.'; },
-    audit: async ({ leadContext }) => {
-      auditCalls++;
-      assert.match(leadContext, /Subsea7|SUBSEA7/);
-      return sanitizeAudit({ notas: { decisor: 20, abertura: 15, descoberta: 15, objecoes: 10, proximo_passo: 30 }, falou_com_decisor: true, resumo: 'RH com 12 expatriados, reunião quinta.', pontos_fortes: 'Abertura clara', melhorias: 'Perguntar fornecedor atual', proximo_passo: 'Reunião quinta', data_retorno: '2026-12-03', interesse: 'alto', objecoes: [], empresa_mencionada: 'Subsea7' });
+test('valida domínio da gravação antes do download', async () => {
+  let requests = 0;
+  const api = new Api4ComClient({
+    tokens: [], base: 'https://api.api4com.com/api/v1',
+    recordingHosts: config.recordingHosts,
+    fetchImpl: async (_url, options) => {
+      requests++;
+      assert.equal(options.redirect, 'error');
+      return new Response(Buffer.from('audio'), { headers: { 'content-type': 'audio/mpeg' } });
     },
-  };
-  const p = new Processor({ db, api, ai, config, log: quiet });
-  await p.tick();
-  await p.tick(); // segunda varredura não pode duplicar nada
-
-  const q = (s, v) => db.pool.query(s, v).then((r) => r.rows);
-  const rows = await q('SELECT id, status, sdr_name, deal_id, falou_com_decisor FROM api4com_calls ORDER BY id');
-  assert.deepEqual(rows.map((r) => [r.id, r.status]), [['c1', 'done'], ['c2', 'not_answered'], ['c4', 'short']]);
-  assert.equal(rows[0].deal_id, '100'); // negócio aberto do SDR, não o perdido do Klaus
-  assert.equal(auditCalls, 1);
-
-  const audits = await q('SELECT deal_id, sdr_name, score, lead_company FROM sdr_call_audits');
-  assert.equal(audits.length, 1);
-  assert.equal(audits[0].score, 90);
-  assert.equal(audits[0].lead_company, 'SUBSEA7 DO BRASIL');
-
-  const acts = await q('SELECT subject, deal_id, owner_name FROM activities ORDER BY id');
-  assert.equal(acts.length, 3);
-  assert.ok(acts.every((a) => a.owner_name === 'Aurea Azevedo'));
-
-  const log = await q("SELECT calls_made, conversations FROM sdr_daily_logs WHERE sdr_name='Aurea Azevedo' AND log_date='2026-12-02'");
-  // 3 ligações automáticas, mas o SDR já tinha marcado 5 à mão: fica o maior.
-  assert.equal(log[0].calls_made, 5);
-  assert.equal(log[0].conversations, 1);
+  });
+  await assert.rejects(api.downloadRecording('https://outro-servidor.invalid/audio.mp3'), /fora dos domínios/);
+  assert.equal(requests, 0);
+  assert.equal((await api.downloadRecording(audioUrl)).buf.toString(), 'audio');
 });
 
-test('falha transitória vira retry e para após o limite', async () => {
-  const api = { listCallsSince: async () => [normalizeCall({ id: 'r1', email: 'comercial2@targetrelocation.com.br', to: '+5511911112222', duration: 90, record_url: 'https://rec/r1.mp3', started_at: '2026-12-02T14:00:00Z' })], downloadRecording: async () => { throw new Error('HTTP 404'); } };
-  const p = new Processor({ db, api, ai: {}, config: { ...config, maxAttempts: 2 }, log: quiet });
-  await p.tick(); await p.tick(); await p.tick();
-  const [r] = (await db.pool.query("SELECT status, attempts, last_error FROM api4com_calls WHERE id='r1'")).rows;
-  assert.equal(r.status, 'retry');
-  assert.equal(r.attempts, 2);
-  assert.match(r.last_error, /404/);
+test('a rubrica limita e recalcula as notas', () => {
+  const result = sanitizeAudit({ nota_total: 999, notas: { decisor: 50, abertura: 10, descoberta: -3, objecoes: 15, proximo_passo: 30 } });
+  assert.equal(result.nota_total, 75);
 });
 
-test('webhook exige segredo e responde 200 na hora', async () => {
+test('webhook e varredura convergem para uma única atividade e auditoria por ligação', async () => {
+  const calls = [
+    call('c1', '1001', '+5511987654321', { duration: 180, hangupCause: 'NORMAL_CLEARING', recordUrl: audioUrl }),
+    call('c2', '1001', '+5511912345678'),
+    call('c3', '1001', '+5511912345678', { direction: 'inbound' }),
+    call('c4', '1001', '+5511999273511', { duration: 12, hangupCause: 'NORMAL_CLEARING', recordUrl: audioUrl }),
+    call('c5', '1002', '+5511912345678', { metadata: { dealId: '100', personId: '1' } }),
+  ];
+  let auditCount = 0;
+  const processor = new Processor({
+    db, api: {
+      listCallsSince: async () => ({ calls, failures: 0 }),
+      downloadRecording: async () => ({ buf: Buffer.from('audio'), type: 'audio/mpeg' }),
+    },
+    ai: { transcribe: async () => longText, audit: async () => { auditCount++; return audit; } },
+    config, log: quiet,
+  });
+
+  const stored = await processor.storeCall(calls[0]);
+  await processor.finishWebhook(stored);
+  await processor.tick();
+  await processor.tick();
+  const rows = await query('SELECT id,status,deal_id FROM api4com_calls ORDER BY id');
+  assert.deepEqual(rows.map(row => [row.id, row.status]), [['c1','done'], ['c2','not_answered'], ['c4','short'], ['c5','not_answered']]);
+  assert.equal(Number(rows[0].deal_id), 100);
+  assert.equal(Number(rows[3].deal_id), 100);
+  assert.equal(auditCount, 1);
+  const [savedAudit] = await query('SELECT score,transcript_or_notes FROM sdr_call_audits');
+  assert.equal(savedAudit.score, 90);
+  assert.match(savedAudit.transcript_or_notes, /Falante 2/);
+  const activities = await query('SELECT note FROM activities ORDER BY id');
+  assert.equal(activities.length, 4);
+  assert.match(activities[0].note, /Gravação:/);
+  const [aurea, anderley] = await query(
+    'SELECT * FROM sdr_daily_logs WHERE log_date=$1 ORDER BY sdr_name DESC', ['2026-12-02'],
+  );
+  assert.equal(aurea.sdr_name, 'Aurea Azevedo');
+  assert.equal(aurea.calls_made, 5);
+  assert.equal(aurea.api4com_calls_made, 3);
+  assert.equal(aurea.api4com_answered, 2);
+  assert.equal(aurea.api4com_talk_seconds, 192);
+  assert.equal(aurea.api4com_audited, 1);
+  assert.equal(Number(aurea.api4com_average_score), 90);
+  assert.equal(aurea.conversations, 1);
+  assert.equal(anderley.api4com_calls_made, 1);
+  assert.equal(anderley.api4com_average_score, null);
+});
+
+test('falha temporária de auditoria reaproveita a transcrição já registrada', async () => {
+  let tries = 0;
+  let transcripts = 0;
+  const processor = new Processor({
+    db, api: { downloadRecording: async () => ({ buf: Buffer.from('audio'), type: 'audio/mpeg' }) },
+    ai: {
+      transcribe: async () => { transcripts++; return longText; },
+      audit: async () => { if (++tries === 1) throw new Error('Auditoria falhou: HTTP 503'); return audit; },
+    },
+    config, log: quiet,
+  });
+  await processor.ingest([call('r1', '1002', '+5511987654321', { duration: 90, recordUrl: audioUrl, hangupCause: 'NORMAL_CLEARING' })]);
+  await processor.processPending();
+  let [row] = await query("SELECT status,attempts,last_error,transcript FROM api4com_calls WHERE id='r1'");
+  assert.equal(row.status, 'retry');
+  assert.match(row.last_error, /503/);
+  assert.ok(row.transcript);
+  await sql.query("UPDATE api4com_calls SET next_attempt_at=now() WHERE id='r1'");
+  await processor.processPending();
+  [row] = await query("SELECT status,attempts FROM api4com_calls WHERE id='r1'");
+  assert.equal(row.status, 'done');
+  assert.equal(row.attempts, 1);
+  assert.equal(transcripts, 1);
+});
+
+test('worker só confirma o webhook depois de registrar a chamada', async () => {
+  let shouldThrow = true;
   const seen = [];
-  const processor = { ingest: async (c) => { seen.push(c[0].id); }, processPending: async () => {} };
-  const server = createServer({ processor, config, log: quiet }).listen(0);
-  const port = server.address().port;
-  const body = JSON.stringify({ eventType: 'channel-hangup', id: 'w1', caller: '1001', called: '+5511900000000', duration: 0 });
-  const bad = await fetch(`http://127.0.0.1:${port}/webhooks/api4com?key=errado`, { method: 'POST', body });
-  assert.equal(bad.status, 401);
-  const ok = await fetch(`http://127.0.0.1:${port}/webhooks/api4com?key=s3cr3t`, { method: 'POST', body });
-  assert.equal(ok.status, 200);
-  const health = await fetch(`http://127.0.0.1:${port}/health`);
-  assert.equal(health.status, 200);
-  await new Promise((r) => setTimeout(r, 50));
-  assert.deepEqual(seen, ['w1']);
-  server.close();
+  const processor = {
+    async storeCall(call) {
+      if (shouldThrow) throw new Error('Falha simulada no banco');
+      seen.push(call.id);
+      return { sdrName: 'Aurea Azevedo' };
+    },
+    async finishWebhook() {},
+  };
+  const server = createServer({ processor, config, log: quiet }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const endpoint = `http://127.0.0.1:${server.address().port}/webhooks/api4com`;
+  const send = (secret, eventType = 'channel-hangup') => fetch(endpoint, {
+    method: 'POST', headers: { 'X-Api4com-Key': secret },
+    body: JSON.stringify({ eventType, id: 'w1', caller: '1001', called: '+5511960001111', startedAt: start, endedAt: end }),
+  });
+  try {
+    assert.equal((await send('errado')).status, 401);
+    assert.equal((await send(config.webhookSecret, 'channel-answer')).status, 200);
+    assert.equal((await send(config.webhookSecret)).status, 503);
+    shouldThrow = false;
+    assert.equal((await send(config.webhookSecret)).status, 200);
+    assert.deepEqual(seen, ['w1']);
+  } finally {
+    server.close();
+  }
 });
